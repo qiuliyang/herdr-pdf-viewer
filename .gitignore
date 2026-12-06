@@ -1,0 +1,5 @@
+.DS_Store
+Thumbs.db
+*.d.ts
+jsconfig.json
+node_modules/

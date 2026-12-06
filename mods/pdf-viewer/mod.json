@@ -1,0 +1,21 @@
+{
+  "place": "none",
+  "focusable": true,
+  "link_handlers": [
+    { "kind": "file", "pattern": "(?i)\\.pdf$" }
+  ],
+  "palette": [
+    {
+      "title": "PDF Viewer: Open PDF in split",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "pdf-viewer" },
+      "words": "pdf viewer document preview"
+    },
+    {
+      "title": "PDF Viewer: Open PDF in new tab",
+      "command": "tab.new",
+      "args": { "mod": "pdf-viewer" },
+      "words": "pdf viewer document preview"
+    }
+  ]
+}
