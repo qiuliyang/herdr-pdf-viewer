@@ -21,6 +21,53 @@ const PAGE_GAP = 16;
 const PAD_X = 16;
 const MAX_CONCURRENT_RENDERS = 2;
 
+const REV_STATE = (globalThis[Symbol.for("herdr.pdfViewer.revState")] ??= {
+  seq: 0,
+  activeByFolder: new Map(), // folderId -> Map<rev, refCount>
+});
+
+function nextRev() {
+  REV_STATE.seq += 1;
+  return `${Date.now().toString(36)}_${REV_STATE.seq}`;
+}
+
+function retainRev(folderId, rev) {
+  if (!folderId || !rev) return;
+  let counts = REV_STATE.activeByFolder.get(folderId);
+  if (!counts) {
+    counts = new Map();
+    REV_STATE.activeByFolder.set(folderId, counts);
+  }
+  counts.set(rev, (counts.get(rev) || 0) + 1);
+}
+
+function releaseRev(folderId, rev) {
+  if (!folderId || !rev) return;
+  const counts = REV_STATE.activeByFolder.get(folderId);
+  if (!counts) return;
+  const next = (counts.get(rev) || 0) - 1;
+  if (next <= 0) counts.delete(rev);
+  else counts.set(rev, next);
+  if (counts.size === 0) REV_STATE.activeByFolder.delete(folderId);
+}
+
+async function pruneCacheFolder(cacheAbs, folderId) {
+  if (!cacheAbs || !folderId) return;
+  try {
+    const entries = await fs.readdir(cacheAbs);
+    const active = REV_STATE.activeByFolder.get(folderId);
+    const sep = cacheAbs.includes("\\") ? "\\" : "/";
+    for (const name of entries) {
+      const m = name.match(/^p\d+-d\d+-v([A-Za-z0-9_-]+)\.(?:png|jpg)$/i);
+      if (!m) continue;
+      if (active && active.has(m[1])) continue;
+      await fs.unlink(`${cacheAbs}${sep}${name}`).catch(() => {});
+    }
+  } catch {
+    // Folder may not exist yet or file is temporarily in use
+  }
+}
+
 function hashString(str) {
   let h = 2166136261;
   for (let i = 0; i < str.length; i++) {
@@ -45,7 +92,11 @@ function dirName(p) {
 }
 
 function normalizeForCompare(p) {
-  return String(p || "").replace(/\\/g, "/").toLowerCase();
+  return String(p || "")
+    .replace(/^\\\\\?\\/, "")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "")
+    .toLowerCase();
 }
 
 function decodeBase64(b64) {
@@ -165,7 +216,10 @@ export default class PdfViewer extends View {
 
     // Render state
     this.docGen = 0;
-    this.rev = 0;
+    this.watchGen = 0;
+    this.cacheId = null;
+    this.rev = "";
+    this.fallbackRev = "";
     this.rendered = new Map(); // key `${page}:${dpi}:${rev}` -> relative image path
     this.fallbackImages = new Map(); // page -> last rendered relative image path (avoids flicker on reload/zoom)
     this.inFlight = new Set(); // active render keys
@@ -217,6 +271,8 @@ export default class PdfViewer extends View {
   }
 
   async close() {
+    this.watchGen += 1;
+    this.docGen += 1;
     this.folderWatch?.cancel?.();
     this.folderWatch = null;
     this.pageInput?.release?.();
@@ -225,6 +281,17 @@ export default class PdfViewer extends View {
     this.pathInput = null;
     this.scroll?.release?.();
     this.scroll = null;
+
+    const prevId = this.cacheId;
+    const prevAbs = this.file ? this.cacheFolderAbs() : null;
+    releaseRev(prevId, this.rev);
+    releaseRev(prevId, this.fallbackRev);
+    this.rev = "";
+    this.fallbackRev = "";
+    this.cacheId = null;
+    if (prevAbs && prevId) {
+      await pruneCacheFolder(prevAbs, prevId);
+    }
   }
 
   targetDpi() {
@@ -235,15 +302,18 @@ export default class PdfViewer extends View {
     return 300;
   }
 
+  cacheFolderId() {
+    return hashString(`${this.machine ?? "local"}::${this.file ?? ""}`);
+  }
+
   cacheFolderRel() {
-    const id = hashString(`${this.machine ?? "local"}::${this.file ?? ""}`);
-    return `data/pdf-viewer/${id}`;
+    return `data/pdf-viewer/${this.cacheFolderId()}`;
   }
 
   cacheFolderAbs() {
     const root = appHome().replace(/[\\/]+$/, "");
     const sep = root.includes("\\") ? "\\" : "/";
-    return `${root}${sep}data${sep}pdf-viewer${sep}${hashString(`${this.machine ?? "local"}::${this.file ?? ""}`)}`;
+    return `${root}${sep}data${sep}pdf-viewer${sep}${this.cacheFolderId()}`;
   }
 
   pageDimensions(pageNum) {
@@ -296,8 +366,22 @@ export default class PdfViewer extends View {
     this.cancelPageEdit();
     this.cancelPathEdit();
 
+    const prevId = this.cacheId;
+    const prevAbs = this.file ? this.cacheFolderAbs() : null;
+    releaseRev(prevId, this.rev);
+    releaseRev(prevId, this.fallbackRev);
+    this.fallbackRev = "";
+    if (prevAbs && prevId) {
+      pruneCacheFolder(prevAbs, prevId);
+    }
+
     this.file = file;
     this.machine = resolveMachine(machine ?? null);
+    this.cacheId = this.cacheFolderId();
+    this.rev = nextRev();
+    retainRev(this.cacheId, this.rev);
+    pruneCacheFolder(this.cacheFolderAbs(), this.cacheId);
+
     this.page = Math.max(1, Number(startPage) || 1);
     this.initialScrollPending = this.page > 1;
     this.pageCount = 0;
@@ -310,17 +394,23 @@ export default class PdfViewer extends View {
     this.visibleRange = { start: this.page, end: this.page };
     this.lastScrollY = -1;
     this.error = null;
-    this.rev += 1;
     this.docGen += 1;
+    this.watchGen += 1;
     const gen = this.docGen;
+    const watchGen = this.watchGen;
 
     this.loadMetadataAndRender(gen, cx);
-    this.startWatching(gen, cx);
+    this.startWatching(watchGen, cx);
   }
 
   reloadDocument(cx) {
     if (!this.file) return;
-    this.rev += 1;
+    releaseRev(this.cacheId, this.fallbackRev);
+    this.fallbackRev = this.rev;
+    this.rev = nextRev();
+    retainRev(this.cacheId, this.rev);
+    pruneCacheFolder(this.cacheFolderAbs(), this.cacheId);
+
     this.docGen += 1;
     this.rendered = new Map();
     this.inFlight = new Set();
@@ -329,33 +419,33 @@ export default class PdfViewer extends View {
     this.loadMetadataAndRender(gen, cx);
   }
 
-  startWatching(gen, cx) {
+  startWatching(watchGen, cx) {
     if (this.machine || !this.file) return;
     const dir = dirName(this.file);
     if (!dir) return;
     this.folderWatch?.cancel?.();
     this.folderWatch = null;
     const targetNorm = normalizeForCompare(this.file);
+    const dirNorm = normalizeForCompare(dir);
 
     cx.spawn(async (cx) => {
       try {
-        while (this.docGen === gen && this.file && !this.machine) {
+        while (this.watchGen === watchGen && this.file && !this.machine) {
           const watch = watchFolder(dir);
           this.folderWatch = watch;
           const changed = await watch;
-          if (this.docGen !== gen) return;
+          if (this.watchGen !== watchGen) return;
           if (!changed || !changed.length) continue;
 
           const matched = changed.some((p) => {
             const norm = normalizeForCompare(p);
-            return norm === targetNorm || norm === normalizeForCompare(dir);
+            return norm === targetNorm || norm === dirNorm;
           });
           if (!matched) continue;
 
           await cx.sleep(350);
-          if (this.docGen !== gen) return;
+          if (this.watchGen !== watchGen) return;
           this.reloadDocument(cx);
-          return;
         }
       } catch {
         // Watch unavailable; user can still click Reload
@@ -395,6 +485,9 @@ export default class PdfViewer extends View {
         this.docTitle = parsed.title;
         this.defaultSize = parsed.defaultSize;
         this.page = Math.min(Math.max(1, this.page), this.pageCount);
+        for (const pNum of [...this.fallbackImages.keys()]) {
+          if (pNum > this.pageCount) this.fallbackImages.delete(pNum);
+        }
         this.loadingDoc = false;
         this.slowLoad = false;
 
@@ -423,10 +516,6 @@ export default class PdfViewer extends View {
               }
             })
             .catch(() => {});
-        }
-
-        if (this.docGen === gen && !this.machine) {
-          this.startWatching(gen, cx);
         }
       } catch (err) {
         if (this.docGen !== gen) return;
